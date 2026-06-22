@@ -1,0 +1,12 @@
+---
+description: Keep this project focused on Unsloth TTS fine-tuning
+alwaysApply: true
+---
+
+# Unsloth TTS Focus
+
+- Primary goal is TTS fine-tuning quality, not text-only LLM training.
+- Follow official Unsloth TTS guide and Orpheus notebook patterns.
+- Default training path must use text + audio TTS objective.
+- Any text-only fallback must be explicitly labeled as non-TTS-complete.
+- Preserve 24 kHz audio requirements for Orpheus/SNAC pipelines.

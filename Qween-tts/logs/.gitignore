@@ -1,0 +1,3 @@
+# Log files from .bat / PowerShell / local runs (keep folder in repo)
+*
+!.gitignore

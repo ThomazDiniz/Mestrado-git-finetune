@@ -1,0 +1,7 @@
+{
+  "epoch": 1,
+  "train_loss_epoch_mean": 5.25523783945091,
+  "eval_loss": 5.179534435272217,
+  "train_points": 3351,
+  "eval_points": 1
+}

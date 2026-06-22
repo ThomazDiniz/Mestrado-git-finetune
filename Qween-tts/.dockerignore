@@ -1,0 +1,20 @@
+# Build context: only docker/ is needed for COPY in Dockerfile.
+# Dataset/code are NOT baked into the image; at `docker run` the whole repo is bind-mounted
+# as -v <repo>:/workspace, so filtered_char/ is still available at /workspace/filtered_char.
+# Excluding huge dirs here only speeds up `docker build` context upload — not runtime.
+
+filtered_char/
+experiments/
+output/
+logs/
+.git/
+.cursor/
+.vs/
+**/__pycache__/
+**/*.pyc
+**/*.arrow
+*.bat
+*.md
+agent-tools/
+# not COPY'd by Dockerfile; mounted at docker run
+scripts/

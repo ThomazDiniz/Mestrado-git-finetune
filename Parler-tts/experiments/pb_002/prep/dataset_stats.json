@@ -1,0 +1,16 @@
+{
+  "timestamp": "2026-05-20 14:43:21",
+  "description_text": "Voz brasileira natural, com sotaque paraibano.",
+  "splits": {
+    "train": {
+      "count": 41067,
+      "avg_prompt_chars": 59.97467553023109
+    },
+    "test": {
+      "count": 885,
+      "avg_prompt_chars": 55.79661016949152
+    }
+  },
+  "dataset_stats_cache_hit": true,
+  "dataset_stats_computed_at": "2026-05-12 14:23:59"
+}

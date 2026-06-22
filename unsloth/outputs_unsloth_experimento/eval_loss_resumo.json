@@ -1,0 +1,18 @@
+[
+  {
+    "run": "artoodtoo_ft_e3",
+    "eval_points": 1,
+    "first_eval_loss": 5.179534435272217,
+    "last_eval_loss": 5.179534435272217,
+    "best_eval_loss": 5.179534435272217,
+    "best_step": 3351
+  },
+  {
+    "run": "smoke_unsloth_tts_snac3",
+    "eval_points": 1,
+    "first_eval_loss": 7.6110453605651855,
+    "last_eval_loss": 7.6110453605651855,
+    "best_eval_loss": 7.6110453605651855,
+    "best_step": 1
+  }
+]

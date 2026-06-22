@@ -1,0 +1,6 @@
+language=pt-BR
+device_inference=cuda
+reference_wav=/workspace/project/filtered_char/wavs/segment_1.wav
+phrases_file=/workspace/project/scripts/inference_phrases_ptbr.txt
+outputs=synthesized_speech_phrase_01.wav … phrase_05.wav
+model=fishaudio/fish-speech-1.5

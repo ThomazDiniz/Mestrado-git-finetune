@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.sample
+__pycache__/
+*.pyc
+*.wav
+*.safetensors
+*.pt
+*.pth

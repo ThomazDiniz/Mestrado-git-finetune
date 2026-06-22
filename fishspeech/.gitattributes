@@ -1,0 +1,7 @@
+scripts/run_inside_container.sh text eol=lf
+scripts/inference_demo.sh text eol=lf
+scripts/infer_five_phrases_lib.sh text eol=lf
+scripts/inference_phrases_ptbr.txt text eol=lf
+scripts/collect_machine_stats.py text eol=lf
+scripts/dataset_extended_stats.py text eol=lf
+scripts/build_listening_manifest.py text eol=lf
