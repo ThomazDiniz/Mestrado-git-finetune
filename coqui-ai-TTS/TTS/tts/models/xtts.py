@@ -1,0 +1,834 @@
+import contextlib
+import logging
+import os
+import pickle
+import time
+from pathlib import Path
+from typing import Any
+
+import librosa
+import torch
+import torch.nn.functional as F
+import torchaudio
+from coqpit import Coqpit
+from trainer.io import load_fsspec
+
+from TTS.config.shared_configs import BaseDatasetConfig
+from TTS.tts.configs.shared_configs import BaseTTSConfig
+from TTS.tts.configs.xtts_config import XttsArgs, XttsAudioConfig, XttsConfig
+from TTS.tts.layers.xtts.gpt import GPT
+from TTS.tts.layers.xtts.hifigan_decoder import HifiDecoder
+from TTS.tts.layers.xtts.stream_generator import init_stream_support
+from TTS.tts.layers.xtts.tokenizer import VoiceBpeTokenizer, split_sentence
+from TTS.tts.layers.xtts.xtts_manager import LanguageManager, SpeakerManager
+from TTS.tts.models.base_tts import BaseTTS
+from TTS.utils.generic_utils import (
+    is_pytorch_at_least_2_4,
+    warn_synthesize_config_deprecated,
+    warn_synthesize_speaker_id_deprecated,
+)
+
+logger = logging.getLogger(__name__)
+
+init_stream_support()
+
+
+def wav_to_mel_cloning(
+    wav,
+    mel_norms_file="../experiments/clips_mel_norms.pth",
+    mel_norms=None,
+    device=torch.device("cpu"),
+    n_fft=4096,
+    hop_length=1024,
+    win_length=4096,
+    power=2,
+    normalized=False,
+    sample_rate=22050,
+    f_min=0,
+    f_max=8000,
+    n_mels=80,
+):
+    """
+    Convert waveform to mel-spectrogram with hard-coded parameters for cloning.
+
+    Args:
+        wav (torch.Tensor): Input waveform tensor.
+        mel_norms_file (str): Path to mel-spectrogram normalization file.
+        mel_norms (torch.Tensor): Mel-spectrogram normalization tensor.
+        device (torch.device): Device to use for computation.
+
+    Returns:
+        torch.Tensor: Mel-spectrogram tensor.
+    """
+    mel_stft = torchaudio.transforms.MelSpectrogram(
+        n_fft=n_fft,
+        hop_length=hop_length,
+        win_length=win_length,
+        power=power,
+        normalized=normalized,
+        sample_rate=sample_rate,
+        f_min=f_min,
+        f_max=f_max,
+        n_mels=n_mels,
+        norm="slaney",
+    ).to(device)
+    wav = wav.to(device)
+    mel = mel_stft(wav)
+    mel = torch.log(torch.clamp(mel, min=1e-5))
+    if mel_norms is None:
+        mel_norms = torch.load(mel_norms_file, map_location=device, weights_only=is_pytorch_at_least_2_4())
+    mel = mel / mel_norms.unsqueeze(0).unsqueeze(-1)
+    return mel
+
+
+def load_audio(audiopath, sampling_rate):
+    # better load setting following: https://github.com/faroit/python_audio_loading_benchmark
+
+    # torchaudio should chose proper backend to load audio depending on platform
+    t0 = time.perf_counter()
+    audio, lsr = torchaudio.load(audiopath)
+    t_load = time.perf_counter() - t0
+
+    # stereo to mono if needed
+    if audio.size(0) != 1:
+        audio = torch.mean(audio, dim=0, keepdim=True)
+
+    if lsr != sampling_rate:
+        t1 = time.perf_counter()
+        audio = torchaudio.functional.resample(audio, lsr, sampling_rate)
+        t_res = time.perf_counter() - t1
+    else:
+        t_res = 0.0
+
+    if t_load > 1.0 or t_res > 1.0:
+        logger.info(
+            "[XTTS][load_audio] path=%s load_s=%.2f resample_s=%.2f sr=%s->%s shape=%s",
+            audiopath,
+            t_load,
+            t_res,
+            lsr,
+            sampling_rate,
+            tuple(audio.shape),
+        )
+
+    # Check some assumptions about audio range. This should be automatically fixed in load_wav_to_torch, but might not be in some edge cases, where we should squawk.
+    # '10' is arbitrarily chosen since it seems like audio will often "overdrive" the [-1,1] bounds.
+    if torch.any(audio > 10) or not torch.any(audio < 0):
+        logger.error("Error with %s. Max=%.2f min=%.2f", audiopath, audio.max(), audio.min())
+    # clip audio invalid values
+    audio.clip_(-1, 1)
+    return audio
+
+
+@contextlib.contextmanager
+def _legacy_safe_globals():
+    """Temporarily allow legacy pickles that reference old module locations.
+
+    TTS.tts.models.xtts.XttsArgs/XttsAudioConfig moved to
+    TTS.tts.configs.xtts_config to avoid circular imports, but are included in
+    the original XTTS checkpoints under that path.
+    """
+    ac = XttsAudioConfig
+    args = XttsArgs
+    restore_module = ac.__module__
+
+    try:
+        # Rebind class identity to legacy location
+        ac.__module__ = __name__
+        args.__module__ = __name__
+
+        # Allow necessary classes for this scope
+        with torch.serialization.safe_globals([ac, args, BaseDatasetConfig, XttsConfig]):
+            yield
+    finally:
+        # Restore canonical identity
+        ac.__module__ = restore_module
+        args.__module__ = restore_module
+
+
+class Xtts(BaseTTS):
+    """XTTS model implementation.
+
+    ❗ Currently it only supports inference.
+
+    Examples:
+        >>> from TTS.tts.configs.xtts_config import XttsConfig
+        >>> from TTS.tts.models.xtts import Xtts
+        >>> config = XttsConfig()
+        >>> model = Xtts.init_from_config(config)
+        >>> model.load_checkpoint(config, checkpoint_dir="paths/to/models_dir/", eval=True)
+    """
+
+    config: XttsConfig
+
+    def __init__(self, config: Coqpit):
+        super().__init__(config, ap=None, tokenizer=None)
+        self.mel_stats_path = None
+        self.gpt_checkpoint = self.args.gpt_checkpoint
+        self.decoder_checkpoint = self.args.decoder_checkpoint  # TODO: check if this is even needed
+        self.gpt_batch_size = self.args.gpt_batch_size
+
+        self.tokenizer = VoiceBpeTokenizer()
+        self.gpt = None
+        self.init_models()
+        self.register_buffer("mel_stats", torch.ones(80))
+
+    def init_models(self):
+        """Initialize the models. We do it here since we need to load the tokenizer first."""
+        if self.tokenizer.tokenizer is not None:
+            self.args.gpt_number_text_tokens = self.tokenizer.get_number_tokens()
+            self.args.gpt_start_text_token = self.tokenizer.tokenizer.token_to_id("[START]")
+            self.args.gpt_stop_text_token = self.tokenizer.tokenizer.token_to_id("[STOP]")
+
+        if self.args.gpt_number_text_tokens:
+            self.gpt = GPT(
+                layers=self.args.gpt_layers,
+                model_dim=self.args.gpt_n_model_channels,
+                start_text_token=self.args.gpt_start_text_token,
+                stop_text_token=self.args.gpt_stop_text_token,
+                heads=self.args.gpt_n_heads,
+                max_text_tokens=self.args.gpt_max_text_tokens,
+                max_mel_tokens=self.args.gpt_max_audio_tokens,
+                max_prompt_tokens=self.args.gpt_max_prompt_tokens,
+                number_text_tokens=self.args.gpt_number_text_tokens,
+                num_audio_tokens=self.args.gpt_num_audio_tokens,
+                start_audio_token=self.args.gpt_start_audio_token,
+                stop_audio_token=self.args.gpt_stop_audio_token,
+                use_perceiver_resampler=self.args.gpt_use_perceiver_resampler,
+                code_stride_len=self.args.gpt_code_stride_len,
+            )
+
+        self.hifigan_decoder = HifiDecoder(
+            input_sample_rate=self.args.input_sample_rate,
+            output_sample_rate=self.args.output_sample_rate,
+            output_hop_length=self.args.output_hop_length,
+            ar_mel_length_compression=self.args.gpt_code_stride_len,
+            decoder_input_dim=self.args.decoder_input_dim,
+            d_vector_dim=self.args.d_vector_dim,
+            cond_d_vector_in_each_upsampling_layer=self.args.cond_d_vector_in_each_upsampling_layer,
+        )
+
+    @torch.inference_mode()
+    def get_gpt_cond_latents(self, audio, sr, length: int = 30, chunk_length: int = 6):
+        """Compute the conditioning latents for the GPT model from the given audio.
+
+        Args:
+            audio (tensor): audio tensor.
+            sr (int): Sample rate of the audio.
+            length (int): Length of the audio in seconds. If < 0, use the whole audio. Defaults to 30.
+            chunk_length (int): Length of the audio chunks in seconds. When `length == chunk_length`, the whole audio
+                is being used without chunking. It must be < `length`. Defaults to 6.
+        """
+        MIN_AUDIO_SECONDS = 0.33
+        if sr != 22050:
+            audio = torchaudio.functional.resample(audio, sr, 22050)
+        if length > 0:
+            audio = audio[:, : 22050 * length]
+        if self.args.gpt_use_perceiver_resampler:
+            style_embs = []
+            for i in range(0, audio.shape[1], 22050 * chunk_length):
+                audio_chunk = audio[:, i : i + 22050 * chunk_length]
+
+                # if the chunk is too short ignore it
+                if audio_chunk.size(-1) < 22050 * MIN_AUDIO_SECONDS:
+                    continue
+
+                mel_chunk = wav_to_mel_cloning(
+                    audio_chunk,
+                    mel_norms=self.mel_stats.cpu(),
+                    n_fft=2048,
+                    hop_length=256,
+                    win_length=1024,
+                    power=2,
+                    normalized=False,
+                    sample_rate=22050,
+                    f_min=0,
+                    f_max=8000,
+                    n_mels=80,
+                )
+                style_emb = self.gpt.get_style_emb(mel_chunk.to(self.device), None)
+                style_embs.append(style_emb)
+
+            # mean style embedding
+            if len(style_embs) == 0:
+                msg = f"Provided reference audio too short (minimum length: {MIN_AUDIO_SECONDS:.2f} seconds)."
+                raise RuntimeError(msg)
+            cond_latent = torch.stack(style_embs).mean(dim=0)
+        else:
+            mel = wav_to_mel_cloning(
+                audio,
+                mel_norms=self.mel_stats.cpu(),
+                n_fft=4096,
+                hop_length=1024,
+                win_length=4096,
+                power=2,
+                normalized=False,
+                sample_rate=22050,
+                f_min=0,
+                f_max=8000,
+                n_mels=80,
+            )
+            cond_latent = self.gpt.get_style_emb(mel.to(self.device))
+        return cond_latent.transpose(1, 2)
+
+    @torch.inference_mode()
+    def get_speaker_embedding(self, audio, sr):
+        audio_16k = torchaudio.functional.resample(audio, sr, 16000)
+        return (
+            self.hifigan_decoder.speaker_encoder.forward(audio_16k.to(self.device), l2_norm=True)
+            .unsqueeze(-1)
+            .to(self.device)
+        )
+
+    def _clone_voice(
+        self, speaker_wav: str | os.PathLike[Any] | list[str | os.PathLike[Any]], **generate_kwargs: Any
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        gpt_conditioning_latents, speaker_embedding = self.get_conditioning_latents(
+            audio_path=speaker_wav,
+            **generate_kwargs,
+        )
+        voice = {"gpt_conditioning_latents": gpt_conditioning_latents, "speaker_embedding": speaker_embedding}
+        metadata = {"name": self.config["model"]}
+        return voice, metadata
+
+    @torch.inference_mode()
+    def get_conditioning_latents(
+        self,
+        audio_path: str | os.PathLike[Any] | list[str | os.PathLike[Any]],
+        max_ref_length: int = 30,
+        gpt_cond_len: int = 6,
+        gpt_cond_chunk_len: int = 6,
+        librosa_trim_db: int | None = None,
+        sound_norm_refs: bool = False,
+        load_sr: int = 22050,
+    ):
+        """Get the conditioning latents for the GPT model from the given audio.
+
+        Args:
+            audio_path (str or List[str]): Path to reference audio file(s).
+            max_ref_length (int): Maximum length of each reference audio in seconds. Defaults to 30.
+            gpt_cond_len (int): Length of the audio used for gpt latents. Defaults to 6.
+            gpt_cond_chunk_len (int): Chunk length used for gpt latents. It must be <= gpt_conf_len. Defaults to 6.
+            librosa_trim_db (int, optional): Trim the audio using this value. If None, not trimming. Defaults to None.
+            sound_norm_refs (bool, optional): Whether to normalize the audio. Defaults to False.
+            load_sr (int, optional): Sample rate to load the audio. Defaults to 22050.
+        """
+        t0 = time.perf_counter()
+        logger.info(
+            "[XTTS][conditioning] begin audio_path=%s max_ref_length=%s gpt_cond_len=%s chunk_len=%s load_sr=%s device=%s",
+            audio_path,
+            max_ref_length,
+            gpt_cond_len,
+            gpt_cond_chunk_len,
+            load_sr,
+            getattr(self, "device", None),
+        )
+        # deal with multiples references
+        if not isinstance(audio_path, list):
+            audio_paths = [audio_path]
+        else:
+            audio_paths = audio_path
+
+        speaker_embeddings = []
+        audios = []
+        speaker_embedding = None
+        for file_path in audio_paths:
+            t_a = time.perf_counter()
+            audio = load_audio(file_path, load_sr)
+            audio = audio[:, : load_sr * max_ref_length].to(self.device)
+            logger.info(
+                "[XTTS][conditioning] loaded ref=%s in %.2fs shape=%s",
+                file_path,
+                time.perf_counter() - t_a,
+                tuple(audio.shape),
+            )
+            if sound_norm_refs:
+                audio = (audio / torch.abs(audio).max()) * 0.75
+            if librosa_trim_db is not None:
+                audio = librosa.effects.trim(audio, top_db=librosa_trim_db)[0]
+
+            # compute latents for the decoder
+            t_se = time.perf_counter()
+            speaker_embedding = self.get_speaker_embedding(audio, load_sr)
+            logger.info(
+                "[XTTS][conditioning] speaker_embedding done in %.2fs",
+                time.perf_counter() - t_se,
+            )
+            speaker_embeddings.append(speaker_embedding)
+
+            audios.append(audio)
+
+        # merge all the audios and compute the latents for the gpt
+        t_cat = time.perf_counter()
+        full_audio = torch.cat(audios, dim=-1)
+        logger.info("[XTTS][conditioning] concat done in %.2fs full_shape=%s", time.perf_counter() - t_cat, tuple(full_audio.shape))
+        t_gpt = time.perf_counter()
+        gpt_cond_latents = self.get_gpt_cond_latents(
+            full_audio, load_sr, length=gpt_cond_len, chunk_length=gpt_cond_chunk_len
+        )  # [1, 1024, T]
+        logger.info("[XTTS][conditioning] gpt_cond_latents done in %.2fs shape=%s", time.perf_counter() - t_gpt, tuple(gpt_cond_latents.shape))
+
+        if speaker_embeddings:
+            speaker_embedding = torch.stack(speaker_embeddings)
+            speaker_embedding = speaker_embedding.mean(dim=0)
+
+        logger.info("[XTTS][conditioning] done total=%.2fs", time.perf_counter() - t0)
+        return gpt_cond_latents, speaker_embedding
+
+    def synthesize(
+        self,
+        text: str,
+        config: BaseTTSConfig | None = None,
+        *,
+        speaker: str | None = None,
+        speaker_wav: str | os.PathLike[Any] | list[str | os.PathLike[Any]] | None = None,
+        voice_dir: str | os.PathLike[Any] | None = None,
+        language: str | None = None,
+        **kwargs,
+    ) -> dict[str, Any]:
+        """Synthesize speech with the given input text.
+
+        Args:
+            text (str): Input text.
+            config: DEPRECATED. Not used.
+            speaker: Custom speaker ID to cache or retrieve a voice.
+            speaker_wav: Path(s) to reference audio, should be >3 seconds long.
+            voice_dir: Folder for cached voices.
+            language (str): Language of the input text.
+            **kwargs: Inference settings. See `inference()`.
+
+        Returns:
+            A dictionary of the output values with `wav` as output waveform, `deterministic_seed` as seed used at inference,
+            `text_input` as text token IDs after tokenizer, `voice_samples` as samples used for cloning, `conditioning_latents`
+            as latents used at inference.
+
+        """
+        if config is not None:
+            warn_synthesize_config_deprecated()
+        if (speaker_id := kwargs.pop("speaker_id", None)) is not None:
+            speaker = speaker_id
+            warn_synthesize_speaker_id_deprecated()
+        for key in ("use_griffin_lim", "do_trim_silence", "extra_aux_input"):
+            kwargs.pop(key, None)
+        assert "zh-cn" if language == "zh" else language in self.config.languages, (
+            f" ❗ Language {language} is not supported. Supported languages are {self.config.languages}"
+        )
+        # Use generally found best tuning knobs for generation.
+        voice_settings = {
+            key: kwargs.pop(key, self.config[key])
+            for key in ["gpt_cond_len", "gpt_cond_chunk_len", "max_ref_len", "sound_norm_refs"]
+        }
+        voice_settings["max_ref_length"] = voice_settings.pop("max_ref_len")
+        inference_settings = {
+            "temperature": self.config.temperature,
+            "length_penalty": self.config.length_penalty,
+            "repetition_penalty": self.config.repetition_penalty,
+            "top_k": self.config.top_k,
+            "top_p": self.config.top_p,
+        }
+        inference_settings.update(kwargs)  # allow overriding of preset settings with kwargs
+        if speaker is not None and speaker in self.speaker_manager.speakers:
+            gpt_cond_latent, speaker_embedding = self.speaker_manager.speakers[speaker].values()
+        else:
+            voice = self.clone_voice(speaker_wav, speaker, voice_dir, **voice_settings)
+            gpt_cond_latent = voice["gpt_conditioning_latents"]
+            speaker_embedding = voice["speaker_embedding"]
+        return self.inference(text, language, gpt_cond_latent, speaker_embedding, **inference_settings)
+
+    @torch.inference_mode()
+    def inference(
+        self,
+        text,
+        language,
+        gpt_cond_latent,
+        speaker_embedding,
+        # GPT inference
+        temperature: float = 0.75,
+        length_penalty: float = 1.0,
+        repetition_penalty: float = 10.0,
+        top_k: int = 50,
+        top_p: float = 0.85,
+        do_sample: bool = True,
+        num_beams: int = 1,
+        speed: float = 1.0,
+        enable_text_splitting: bool = False,
+        **hf_generate_kwargs: Any,
+    ):
+        """
+        This function produces an audio clip of the given text being spoken with the given reference voice.
+
+        Args:
+            text: (str) Text to be spoken.
+
+            gpt_cond_latent: GPT conditioning latents.
+
+            speaker_embedding: Target speaker embedding.
+
+            language: (str) Language of the voice to be generated.
+
+            temperature: (float) The softmax temperature of the autoregressive model. Defaults to 0.65.
+
+            length_penalty: (float) Exponential penalty to the length that is used with beam-based
+                generation. It is applied as an exponent to the sequence length, which in turn is
+                used to divide the score of the sequence. Since the score is the log likelihood of
+                the sequence (i.e. negative), `length_penalty` > 0.0 promotes longer sequences,
+                while `length_penalty` < 0.0 encourages shorter sequences.
+
+            repetition_penalty: (float) A penalty that prevents the autoregressive decoder from repeating itself during
+                decoding. Can be used to reduce the incidence of long silences or "uhhhhhhs", etc. Defaults to 2.0.
+
+            top_k: (int) K value used in top-k sampling. [0,inf]. Lower values mean the decoder produces more "likely"
+                (aka boring) outputs. Defaults to 50.
+
+            top_p: (float) P value used in nucleus sampling. (0,1]. Lower values mean the decoder produces more "likely"
+                (aka boring) outputs. Defaults to 0.8.
+
+            hf_generate_kwargs: (`**kwargs`) The huggingface Transformers generate API is used for the autoregressive
+                transformer. Extra keyword args fed to this function get forwarded directly to that API. Documentation
+                here: https://huggingface.co/docs/transformers/internal/generation_utils
+
+        Returns:
+            Generated audio clip(s) as a torch tensor. Shape 1,S if k=1 else, (k,1,S) where S is the sample length.
+            Sample rate is 24kHz.
+        """
+        language = language.split("-")[0]  # remove the country code
+        length_scale = 1.0 / max(speed, 0.05)
+        gpt_cond_latent = gpt_cond_latent.to(self.device)
+        speaker_embedding = speaker_embedding.to(self.device)
+        if enable_text_splitting:
+            text = split_sentence(text, language, self.tokenizer.char_limits[language])
+        else:
+            text = [text]
+
+        wavs = []
+        gpt_latents_list = []
+        for sent in text:
+            sent = sent.strip().lower()
+            text_tokens = torch.IntTensor(self.tokenizer.encode(sent, lang=language)).unsqueeze(0).to(self.device)
+
+            assert text_tokens.shape[-1] < self.args.gpt_max_text_tokens, (
+                " ❗ XTTS can only generate text with a maximum of 400 tokens."
+            )
+
+            with torch.no_grad():
+                gpt_codes = self.gpt.generate(
+                    cond_latents=gpt_cond_latent,
+                    text_inputs=text_tokens,
+                    do_sample=do_sample,
+                    top_p=top_p,
+                    top_k=top_k,
+                    temperature=temperature,
+                    num_return_sequences=self.gpt_batch_size,
+                    num_beams=num_beams,
+                    length_penalty=length_penalty,
+                    repetition_penalty=repetition_penalty,
+                    output_attentions=False,
+                    **hf_generate_kwargs,
+                )
+                expected_output_len = torch.tensor(
+                    [gpt_codes.shape[-1] * self.gpt.code_stride_len], device=text_tokens.device
+                )
+
+                text_len = torch.tensor([text_tokens.shape[-1]], device=self.device)
+                gpt_latents = self.gpt(
+                    text_tokens,
+                    text_len,
+                    gpt_codes,
+                    expected_output_len,
+                    cond_latents=gpt_cond_latent,
+                    return_attentions=False,
+                    return_latent=True,
+                )
+
+                if length_scale != 1.0:
+                    gpt_latents = F.interpolate(
+                        gpt_latents.transpose(1, 2), scale_factor=length_scale, mode="linear"
+                    ).transpose(1, 2)
+
+                gpt_latents_list.append(gpt_latents.cpu())
+                wavs.append(self.hifigan_decoder(gpt_latents, g=speaker_embedding).cpu().squeeze())
+
+        return {
+            "wav": torch.cat(wavs, dim=0).numpy(),
+            "gpt_latents": torch.cat(gpt_latents_list, dim=1).numpy(),
+            "speaker_embedding": speaker_embedding,
+        }
+
+    def handle_chunks(self, wav_gen, wav_gen_prev, wav_overlap, overlap_len):
+        """Handle chunk formatting in streaming mode"""
+        wav_chunk = wav_gen[:-overlap_len]
+        if wav_gen_prev is not None:
+            wav_chunk = wav_gen[(wav_gen_prev.shape[0] - overlap_len) : -overlap_len]
+        if wav_overlap is not None:
+            # cross fade the overlap section
+            if overlap_len > len(wav_chunk):
+                # wav_chunk is smaller than overlap_len, pass on last wav_gen
+                if wav_gen_prev is not None:
+                    wav_chunk = wav_gen[(wav_gen_prev.shape[0] - overlap_len) :]
+                else:
+                    # not expecting will hit here as problem happens on last chunk
+                    wav_chunk = wav_gen[-overlap_len:]
+                return wav_chunk, wav_gen, None
+            else:
+                crossfade_wav = wav_chunk[:overlap_len]
+                crossfade_wav = crossfade_wav * torch.linspace(0.0, 1.0, overlap_len).to(crossfade_wav.device)
+                wav_chunk[:overlap_len] = wav_overlap * torch.linspace(1.0, 0.0, overlap_len).to(wav_overlap.device)
+                wav_chunk[:overlap_len] += crossfade_wav
+
+        wav_overlap = wav_gen[-overlap_len:]
+        wav_gen_prev = wav_gen
+        return wav_chunk, wav_gen_prev, wav_overlap
+
+    @torch.inference_mode()
+    def inference_stream(
+        self,
+        text,
+        language,
+        gpt_cond_latent,
+        speaker_embedding,
+        # Streaming
+        stream_chunk_size=20,
+        overlap_wav_len=1024,
+        # GPT inference
+        temperature=0.75,
+        length_penalty=1.0,
+        repetition_penalty=10.0,
+        top_k=50,
+        top_p=0.85,
+        do_sample=True,
+        speed=1.0,
+        enable_text_splitting=False,
+        **hf_generate_kwargs,
+    ):
+        language = language.split("-")[0]  # remove the country code
+        length_scale = 1.0 / max(speed, 0.05)
+        gpt_cond_latent = gpt_cond_latent.to(self.device)
+        speaker_embedding = speaker_embedding.to(self.device)
+        if enable_text_splitting:
+            text = split_sentence(text, language, self.tokenizer.char_limits[language])
+        else:
+            text = [text]
+
+        for sent in text:
+            sent = sent.strip().lower()
+            text_tokens = torch.IntTensor(self.tokenizer.encode(sent, lang=language)).unsqueeze(0).to(self.device)
+
+            assert text_tokens.shape[-1] < self.args.gpt_max_text_tokens, (
+                " ❗ XTTS can only generate text with a maximum of 400 tokens."
+            )
+
+            fake_inputs = self.gpt.compute_embeddings(
+                gpt_cond_latent.to(self.device),
+                text_tokens,
+            )
+            gpt_generator = self.gpt.get_generator(
+                fake_inputs=fake_inputs,
+                top_k=top_k,
+                top_p=top_p,
+                temperature=temperature,
+                do_sample=do_sample,
+                num_beams=1,
+                num_return_sequences=1,
+                length_penalty=float(length_penalty),
+                repetition_penalty=float(repetition_penalty),
+                output_attentions=False,
+                output_hidden_states=True,
+                return_dict_in_generate=True,
+                **hf_generate_kwargs,
+            )
+
+            last_tokens = []
+            all_latents = []
+            wav_gen_prev = None
+            wav_overlap = None
+            is_end = False
+
+            while not is_end:
+                try:
+                    x, latent = next(gpt_generator)
+                    last_tokens += [x]
+                    all_latents += [latent]
+                except StopIteration:
+                    is_end = True
+
+                if is_end or (stream_chunk_size > 0 and len(last_tokens) >= stream_chunk_size):
+                    gpt_latents = torch.cat(all_latents, dim=0)[None, :]
+                    if length_scale != 1.0:
+                        gpt_latents = F.interpolate(
+                            gpt_latents.transpose(1, 2), scale_factor=length_scale, mode="linear"
+                        ).transpose(1, 2)
+                    wav_gen = self.hifigan_decoder(gpt_latents, g=speaker_embedding.to(self.device))
+                    wav_chunk, wav_gen_prev, wav_overlap = self.handle_chunks(
+                        wav_gen.squeeze(), wav_gen_prev, wav_overlap, overlap_wav_len
+                    )
+                    last_tokens = []
+                    yield wav_chunk
+
+    def forward(self):
+        raise NotImplementedError(
+            "XTTS has a dedicated trainer, please check the XTTS docs: https://coqui-tts.readthedocs.io/en/latest/models/xtts.html#training"
+        )
+
+    def eval_step(self):
+        raise NotImplementedError(
+            "XTTS has a dedicated trainer, please check the XTTS docs: https://coqui-tts.readthedocs.io/en/latest/models/xtts.html#training"
+        )
+
+    @staticmethod
+    def init_from_config(config: "XttsConfig", **kwargs):  # pylint: disable=unused-argument
+        return Xtts(config)
+
+    def eval(self):  # pylint: disable=redefined-builtin
+        """Sets the model to evaluation mode. Overrides the default eval() method to also set the GPT model to eval mode."""
+        self.gpt.init_gpt_for_inference()
+        super().eval()
+
+    def _load_checkpoint(self, model_path: Path) -> dict:
+        try:
+            checkpoint = load_fsspec(model_path, map_location=torch.device("cpu"))
+        except pickle.UnpicklingError:
+            # original checkpoint containing XttsConfig instead of dict
+            with _legacy_safe_globals():
+                checkpoint = torch.load(
+                    model_path, map_location=torch.device("cpu"), weights_only=is_pytorch_at_least_2_4()
+                )
+            if isinstance(checkpoint["config"], XttsConfig):
+                checkpoint["config"].speakers = []
+                checkpoint["config"] = checkpoint["config"].to_dict()
+                torch.save(checkpoint, model_path)
+        return checkpoint["model"]
+
+    def get_compatible_checkpoint_state_dict(self, model_path: Path) -> dict:
+        checkpoint = self._load_checkpoint(model_path)
+        # remove xtts gpt trainer extra keys
+        ignore_keys = ["torch_mel_spectrogram_style_encoder", "torch_mel_spectrogram_dvae", "dvae"]
+        for key in list(checkpoint.keys()):
+            # check if it is from the coqui Trainer if so convert it
+            if key.startswith("xtts."):
+                new_key = key.replace("xtts.", "")
+                checkpoint[new_key] = checkpoint[key]
+                del checkpoint[key]
+                key = new_key
+
+            # remove unused keys
+            if key.split(".")[0] in ignore_keys:
+                del checkpoint[key]
+
+        return checkpoint
+
+    def load_checkpoint(
+        self,
+        config: "XttsConfig",
+        checkpoint_dir: str | os.PathLike[Any] | None = None,
+        checkpoint_path: str | os.PathLike[Any] | None = None,
+        vocab_path: str | os.PathLike[Any] | None = None,
+        eval: bool = True,
+        strict: bool = True,
+        use_deepspeed: bool = False,
+        speaker_file_path: str | os.PathLike[Any] | None = None,
+    ):
+        """
+        Loads a checkpoint from disk and initializes the model's state and tokenizer.
+
+        Args:
+            config (dict): The configuration dictionary for the model.
+            checkpoint_dir (str, optional): The directory where the checkpoint is stored. Defaults to None.
+            checkpoint_path (str, optional): The path to the checkpoint file. Defaults to None.
+            vocab_path (str, optional): The path to the vocabulary file. Defaults to None.
+            eval (bool, optional): Whether to set the model to evaluation mode. Defaults to True.
+            strict (bool, optional): Whether to strictly enforce that the keys in the checkpoint match the keys in the model. Defaults to True.
+
+        Returns:
+            None
+        """
+        if checkpoint_dir is None and checkpoint_path is None:
+            msg = "You need to specify at least one of `checkpoint_dir`, `checkpoint_path`"
+            raise ValueError(msg)
+        if checkpoint_dir is None:
+            checkpoint_dir = Path(checkpoint_path).parent
+        checkpoint_dir = Path(checkpoint_dir)
+        if checkpoint_dir.is_file():
+            msg = f"You passed a file to `checkpoint_dir=`. Use `checkpoint_path={checkpoint_dir}` instead."
+            raise ValueError(msg)
+        model_path = Path(checkpoint_path) if checkpoint_path is not None else checkpoint_dir / "model.pth"
+        if vocab_path is None:
+            if (checkpoint_dir / "vocab.json").is_file():
+                vocab_path = checkpoint_dir / "vocab.json"
+            else:
+                vocab_path = Path(config.model_args.tokenizer_file)
+
+        if speaker_file_path is None:
+            speaker_file_path = checkpoint_dir / "speakers_xtts.pth"
+
+        t0 = time.perf_counter()
+        logger.info("[XTTS][load_checkpoint] begin model_path=%s checkpoint_dir=%s", model_path, checkpoint_dir)
+        logger.info(
+            "[XTTS][load_checkpoint] vocab_path=%s speaker_file_path=%s eval=%s strict=%s use_deepspeed=%s",
+            vocab_path,
+            speaker_file_path,
+            eval,
+            strict,
+            use_deepspeed,
+        )
+
+        self.language_manager = LanguageManager(config)
+        self.speaker_manager = None
+        if speaker_file_path is not None and os.path.exists(speaker_file_path):
+            self.speaker_manager = SpeakerManager(speaker_file_path)
+            logger.info("[XTTS][load_checkpoint] speaker_manager loaded from %s", speaker_file_path)
+
+        if Path(vocab_path).is_file():
+            t_tok = time.perf_counter()
+            self.tokenizer = VoiceBpeTokenizer(vocab_file=vocab_path)
+            logger.info("[XTTS][load_checkpoint] tokenizer loaded in %.2fs", time.perf_counter() - t_tok)
+        else:
+            msg = (
+                f"`vocab.json` file not found in `{checkpoint_dir}`. Move the file there or "
+                "specify alternative path in `model_args.tokenizer_file` in `config.json`"
+            )
+            raise FileNotFoundError(msg)
+
+        t_init = time.perf_counter()
+        self.init_models()
+        logger.info("[XTTS][load_checkpoint] init_models done in %.2fs", time.perf_counter() - t_init)
+
+        t_ckpt = time.perf_counter()
+        logger.info("[XTTS][load_checkpoint] get_compatible_checkpoint_state_dict begin")
+        checkpoint = self.get_compatible_checkpoint_state_dict(model_path)
+        try:
+            n_keys = len(checkpoint.keys())
+        except Exception:
+            n_keys = "?"
+        logger.info(
+            "[XTTS][load_checkpoint] get_compatible_checkpoint_state_dict done in %.2fs keys=%s",
+            time.perf_counter() - t_ckpt,
+            n_keys,
+        )
+
+        # deal with v1 and v1.1. V1 has the init_gpt_for_inference keys, v1.1 do not
+        try:
+            t_sd = time.perf_counter()
+            logger.info("[XTTS][load_checkpoint] load_state_dict begin strict=%s", strict)
+            self.load_state_dict(checkpoint, strict=strict)
+            logger.info("[XTTS][load_checkpoint] load_state_dict done in %.2fs", time.perf_counter() - t_sd)
+        except:
+            if eval:
+                self.gpt.init_gpt_for_inference(kv_cache=self.args.kv_cache)
+            t_sd2 = time.perf_counter()
+            logger.info("[XTTS][load_checkpoint] load_state_dict retry begin strict=%s", strict)
+            self.load_state_dict(checkpoint, strict=strict)
+            logger.info("[XTTS][load_checkpoint] load_state_dict retry done in %.2fs", time.perf_counter() - t_sd2)
+
+        if eval:
+            self.hifigan_decoder.eval()
+            t_gpt = time.perf_counter()
+            self.gpt.init_gpt_for_inference(kv_cache=self.args.kv_cache, use_deepspeed=use_deepspeed)
+            self.gpt.eval()
+            logger.info("[XTTS][load_checkpoint] gpt init+eval done in %.2fs", time.perf_counter() - t_gpt)
+
+        logger.info("[XTTS][load_checkpoint] done total=%.2fs", time.perf_counter() - t0)
+
+    def train_step(self):
+        raise NotImplementedError(
+            "XTTS has a dedicated trainer, please check the XTTS docs: https://coqui-tts.readthedocs.io/en/latest/models/xtts.html#training"
+        )

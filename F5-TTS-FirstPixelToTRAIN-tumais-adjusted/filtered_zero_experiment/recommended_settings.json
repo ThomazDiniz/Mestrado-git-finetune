@@ -1,0 +1,18 @@
+{
+  "description": "Preset de referência para treino do zero em filtered_char (copiar/ajustar no Gradio Train Data)",
+  "project_data": "filtered_char",
+  "dataset_name_cli": "filtered",
+  "checkpoint_project": "filtered_zero_experiment",
+  "train_from_scratch": true,
+  "finetune": false,
+  "file_checkpoint_train": "",
+  "exp_name": "F5TTS_Base",
+  "tokenizer_file": "/workspace/F5-TTS/data/filtered_char/vocab.txt",
+  "epochs": 100,
+  "learning_rate": 7.5e-5,
+  "save_every_epochs": 1,
+  "save_per_updates": 0,
+  "last_per_steps": 0,
+  "batch_size_type": "frame",
+  "mixed_precision": "none"
+}
